@@ -16,6 +16,7 @@ from telethon import TelegramClient, types
 BASE = os.path.dirname(os.path.abspath(__file__))
 CONFIG = os.path.join(BASE, "config.json")
 SESSION = os.path.join(BASE, "my_session")
+DOWNLOADS = os.path.join(BASE, "downloads")
 BLOCK = 512 * 1024  # request size; part boundaries are multiples of this
 
 
@@ -53,10 +54,11 @@ class App:
         root.title("دانلودر تلگرام")
         root.resizable(False, False)
         cfg = load_json(CONFIG)
+        os.makedirs(DOWNLOADS, exist_ok=True)
         self.api_id = tk.StringVar(value=cfg.get("api_id", ""))
         self.api_hash = tk.StringVar(value=cfg.get("api_hash", ""))
         self.link = tk.StringVar()
-        self.folder = tk.StringVar(value=cfg.get("folder", BASE))
+        self.folder = tk.StringVar(value=cfg.get("folder", DOWNLOADS))
         self.parts = tk.IntVar(value=cfg.get("parts", 1))
         self.status = tk.StringVar(value="آماده")
 

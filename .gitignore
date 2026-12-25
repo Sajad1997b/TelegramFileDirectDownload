@@ -1,0 +1,27 @@
+# Secrets: never commit these
+config.json
+config.json.tmp
+*.session
+*.session-journal
+.env
+
+# Downloads and resume data
+downloads/
+*.part
+*.state
+*.state.tmp
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+build/
+dist/
+*.spec
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
