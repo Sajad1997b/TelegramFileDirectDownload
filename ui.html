@@ -28,6 +28,7 @@ dialog{border:0;border-radius:20px;background:var(--bg);color:var(--fg);width:32
 <div class="card" id="download">
 <label>لینک پیام (خالی = آخرین فایل Saved Messages)</label><input id="link" class="ltr">
 <label>پوشه ذخیره</label><div class="row"><input id="folder" class="ltr"><button onclick="pick('folder','pick_folder')">انتخاب</button></div>
+<label>لینک مستقیم (تا وقتی برنامه باز است)</label><div class="row"><input id="direct" class="ltr" readonly onclick="this.select()"><button id="mk" onclick="start('link')">ساخت لینک مستقیم</button></div>
 </div>
 <div class="card hide" id="upload">
 <label>فایل</label><div class="row"><input id="file" class="ltr" readonly><button onclick="pick('file','pick_file')">انتخاب</button></div>
@@ -42,12 +43,13 @@ dialog{border:0;border-radius:20px;background:var(--bg);color:var(--fg);width:32
 const $=id=>document.getElementById(id);let current='download';
 function tab(n){current=n;for(const x of ['download','upload']){$(x).classList.toggle('hide',x!==n);$('t-'+x).classList.toggle('on',x===n)}}
 async function pick(id,fn){const v=await pywebview.api[fn]();if(v)$(id).value=v}
-function busy(b){$('go').disabled=b;$('stop').disabled=!b}
-function start(){const d={};for(const i of ['api_id','api_hash','proxy','parts','link','folder','file','mode','dest','caption'])d[i]=$(i).value;
+function busy(b){$('go').disabled=$('mk').disabled=b;$('stop').disabled=!b}
+function start(kind){$('direct').value='';const d={};for(const i of ['api_id','api_hash','proxy','parts','link','folder','file','mode','dest','caption'])d[i]=$(i).value;
 if(!/^\d+$/.test(d.api_id.trim())||!d.api_hash.trim()){$('status').textContent='API ID و API Hash را درست وارد کنید.';return}
-busy(true);pywebview.api.start(current,d)}
+busy(true);pywebview.api.start(kind||current,d)}
 function progress(p,t){$('fill').style.width=p+'%';$('status').textContent=t}
-function finished(t){busy(false);$('status').textContent=t;$('dlg').close('done')}
+function linked(u){$('direct').value=u;$('status').textContent='لینک آماده است. برای بستن آن «توقف» را بزنید.'}
+function finished(t){$('direct').value='';busy(false);$('status').textContent=t;$('dlg').close('done')}
 function ask(q,hidden){$('q').textContent=q;$('a').value='';$('a').type=hidden?'password':'text';$('dlg').returnValue='';$('dlg').showModal()}
 $('dlg').addEventListener('close',()=>{const r=$('dlg').returnValue;if(r!=='done')pywebview.api.answer(r==='ok'?$('a').value:'')});
 window.addEventListener('pywebviewready',async()=>{const c=await pywebview.api.config();for(const k in c)if($(k))$(k).value=c[k]});

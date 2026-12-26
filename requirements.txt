@@ -3,3 +3,6 @@ cryptg
 python-socks[asyncio]
 pywebview
 hachoir
+aiohttp
+TelethonFakeTLS==2022.4.4.16.37.38.728726
+cryptography

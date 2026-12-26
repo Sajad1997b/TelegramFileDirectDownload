@@ -26,3 +26,7 @@ Thumbs.db
 .vscode/
 .idea/
 upload_state/
+# Cloudflare Tunnel binary
+cloudflared
+cloudflared.exe
+cloudflared-*

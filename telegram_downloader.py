@@ -7,6 +7,7 @@ import time
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import webview
+from share import share
 from telethon import TelegramClient, connection, functions, helpers, types, utils
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -51,8 +52,13 @@ def proxy_options(text):
             secret = query["secret"][0]
         except (KeyError, ValueError):
             raise RuntimeError("لینک پروکسی MTProto کامل نیست.")
-        if secret.lower().startswith("ee"):
-            raise RuntimeError("سکرت‌های ee (Fake TLS) پشتیبانی نمی‌شوند.")
+        if secret.lower().startswith("ee") or (secret.startswith("7") and not all(c in "0123456789abcdefABCDEF" for c in secret)):
+            try:
+                from fake_tls import FakeTLS
+            except ImportError:
+                raise RuntimeError("برای سکرت ee کتابخانه‌ها را دوباره نصب کنید (پایتون 3.10+).")
+            key = secret[2:] if secret.lower().startswith("ee") else secret[1:]
+            return {"connection": FakeTLS, "proxy": (server, port, key)}
         return {"connection": connection.ConnectionTcpMTProxyRandomizedIntermediate,
                 "proxy": (server, port, secret)}
     if url.scheme in ("socks5", "socks4", "http") and url.hostname and url.port:
@@ -131,13 +137,17 @@ class Api:
             count = max(1, min(8, int(d["parts"])))
             self._emit("progress", 0, "در حال اتصال...")
             await self._connect(d)
-            if kind == "download":
+            if kind in ("download", "link"):
                 msg = await self.find_message(d["link"].strip())
                 if not msg or not msg.file or not msg.file.size:
                     raise RuntimeError("فایلی پیدا نشد.")
-                os.makedirs(d["folder"], exist_ok=True)
-                path = await self.download(msg, d["folder"], count)
-                final = "✅ ذخیره شد: " + os.path.basename(path)
+                if kind == "link":
+                    self._emit("progress", 0, "در حال ساخت لینک...")
+                    await share(self._client, msg, BASE, lambda url: self._emit("linked", url))
+                else:
+                    os.makedirs(d["folder"], exist_ok=True)
+                    path = await self.download(msg, d["folder"], count)
+                    final = "✅ ذخیره شد: " + os.path.basename(path)
             else:
                 await self._upload(d["file"], d["dest"].strip(), d["caption"],
                                    d["mode"] == "file", count)
