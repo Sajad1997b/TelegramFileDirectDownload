@@ -1,23 +1,20 @@
-"""Telegram file downloader: GUI, resume, selectable number of parts.
-
-pip install telethon cryptg
-"""
+"""Telegram downloader / uploader with resume (pywebview UI in ui.html)."""
 import asyncio
 import json
 import os
-import queue
 import threading
 import time
-import tkinter as tk
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from urllib.parse import parse_qs, unquote, urlsplit
 
-from telethon import TelegramClient, types
+import webview
+from telethon import TelegramClient, connection, functions, helpers, types, utils
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 CONFIG = os.path.join(BASE, "config.json")
 SESSION = os.path.join(BASE, "my_session")
 DOWNLOADS = os.path.join(BASE, "downloads")
-BLOCK = 512 * 1024  # request size; part boundaries are multiples of this
+UPLOADS = os.path.join(BASE, "upload_state")
+BLOCK = 512 * 1024
 
 
 def load_json(path):
@@ -42,123 +39,200 @@ def split_parts(size, count):
     return [{"start": a, "end": b, "done": 0} for a, b in zip(edges, edges[1:])]
 
 
-class App:
-    def __init__(self, root):
-        self.root = root
-        self.ui = queue.Queue()
-        self.client = None
-        self.task = None
-        self.loop = asyncio.new_event_loop()
-        threading.Thread(target=self.loop.run_forever, daemon=True).start()
-
-        root.title("دانلودر تلگرام")
-        root.resizable(False, False)
-        cfg = load_json(CONFIG)
-        os.makedirs(DOWNLOADS, exist_ok=True)
-        self.api_id = tk.StringVar(value=cfg.get("api_id", ""))
-        self.api_hash = tk.StringVar(value=cfg.get("api_hash", ""))
-        self.link = tk.StringVar()
-        self.folder = tk.StringVar(value=cfg.get("folder", DOWNLOADS))
-        self.parts = tk.IntVar(value=cfg.get("parts", 1))
-        self.status = tk.StringVar(value="آماده")
-
-        frame = ttk.Frame(root, padding=12)
-        frame.grid()
-
-        def row(r, text, widget):
-            ttk.Label(frame, text=text).grid(row=r, column=2, sticky="e", padx=6, pady=4)
-            widget.grid(row=r, column=1, sticky="we", pady=4)
-
-        row(0, "API ID", ttk.Entry(frame, textvariable=self.api_id, width=55))
-        row(1, "API Hash", ttk.Entry(frame, textvariable=self.api_hash, show="*"))
-        row(2, "لینک پیام", ttk.Entry(frame, textvariable=self.link))
-        ttk.Label(frame, text="خالی = آخرین فایل Saved Messages").grid(row=3, column=1, sticky="e")
-        row(4, "پوشه ذخیره", ttk.Entry(frame, textvariable=self.folder))
-        ttk.Button(frame, text="انتخاب", command=self.choose).grid(row=4, column=0, padx=4)
-        row(5, "تعداد بخش (۱ تا ۸)", ttk.Spinbox(frame, from_=1, to=8, textvariable=self.parts, width=5))
-
-        self.bar = ttk.Progressbar(frame, maximum=100)
-        self.bar.grid(row=6, column=0, columnspan=3, sticky="we", pady=8)
-        ttk.Label(frame, textvariable=self.status).grid(row=7, column=0, columnspan=3)
-
-        buttons = ttk.Frame(frame)
-        buttons.grid(row=8, column=0, columnspan=3, pady=(8, 0))
-        self.start_btn = ttk.Button(buttons, text="شروع / ادامه", command=self.start)
-        self.start_btn.pack(side="right", padx=4)
-        self.pause_btn = ttk.Button(buttons, text="توقف", command=self.pause, state="disabled")
-        self.pause_btn.pack(side="right", padx=4)
-
-        root.protocol("WM_DELETE_WINDOW", self.close)
-        self.poll()
-
-    # ---------- GUI thread ----------
-    def poll(self):
-        while not self.ui.empty():
-            self.ui.get()()
-        self.root.after(100, self.poll)
-
-    def choose(self):
-        path = filedialog.askdirectory(initialdir=self.folder.get())
-        if path:
-            self.folder.set(path)
-
-    def start(self):
+def proxy_options(text):
+    """Turn the proxy field into TelegramClient keyword arguments."""
+    if not text:
+        return {}
+    url = urlsplit(text)
+    query = parse_qs(url.query)
+    if url.scheme == "tg" or url.netloc in ("t.me", "telegram.me"):
         try:
-            api_id = int(self.api_id.get().strip())
-            parts = max(1, min(8, self.parts.get()))
-        except (ValueError, tk.TclError):
-            messagebox.showerror("خطا", "API ID و تعداد بخش باید عدد باشند.")
+            server, port = query["server"][0], int(query["port"][0])
+            secret = query["secret"][0]
+        except (KeyError, ValueError):
+            raise RuntimeError("لینک پروکسی MTProto کامل نیست.")
+        if secret.lower().startswith("ee"):
+            raise RuntimeError("سکرت‌های ee (Fake TLS) پشتیبانی نمی‌شوند.")
+        return {"connection": connection.ConnectionTcpMTProxyRandomizedIntermediate,
+                "proxy": (server, port, secret)}
+    if url.scheme in ("socks5", "socks4", "http") and url.hostname and url.port:
+        return {"proxy": {"proxy_type": url.scheme, "addr": url.hostname, "port": url.port,
+                          "rdns": True,
+                          "username": unquote(url.username) if url.username else None,
+                          "password": unquote(url.password) if url.password else None}}
+    raise RuntimeError("پروکسی معتبر نیست. نمونه: socks5://127.0.0.1:10808")
+
+
+class Api:
+    """Public methods are callable from JavaScript."""
+
+    def __init__(self):
+        self._window = self._client = self._key = self._task = self._answer = None
+        self._loop = asyncio.new_event_loop()
+        threading.Thread(target=self._loop.run_forever, daemon=True).start()
+
+    def config(self):
+        return {"folder": DOWNLOADS, "parts": 1, **load_json(CONFIG)}
+
+    def pick_folder(self):
+        result = self._window.create_file_dialog(webview.FOLDER_DIALOG)
+        return result[0] if result else None
+
+    def pick_file(self):
+        result = self._window.create_file_dialog(webview.OPEN_DIALOG)
+        return result[0] if result else None
+
+    def start(self, kind, data):
+        if self._task and not self._task.done():
             return
-        api_hash = self.api_hash.get().strip()
-        folder = self.folder.get().strip()
-        if not api_hash or not os.path.isdir(folder):
-            messagebox.showerror("خطا", "API Hash یا پوشه ذخیره درست نیست.")
-            return
-        save_json(CONFIG, {"api_id": str(api_id), "api_hash": api_hash,
-                           "folder": folder, "parts": parts})
-        self.start_btn.config(state="disabled")
-        self.pause_btn.config(state="normal")
-        self.status.set("در حال اتصال...")
-        coro = self.run(api_id, api_hash, self.link.get().strip(), folder, parts)
-        self.task = asyncio.run_coroutine_threadsafe(coro, self.loop)
+        self._task = asyncio.run_coroutine_threadsafe(self._run(kind, data), self._loop)
 
     def pause(self):
-        if self.task:
-            self.task.cancel()
+        if self._task:
+            self._task.cancel()
 
-    def close(self):
-        self.pause()
+    def answer(self, value):
+        future = self._answer
+        if future:
+            self._loop.call_soon_threadsafe(lambda: future.done() or future.set_result(value))
 
-        async def shutdown():
-            await asyncio.sleep(0.3)
-            if self.client:
-                await self.client.disconnect()
-
+    def _emit(self, name, *args):
         try:
-            asyncio.run_coroutine_threadsafe(shutdown(), self.loop).result(timeout=5)
+            self._window.evaluate_js(f"{name}(...{json.dumps(args)})")
         except Exception:
-            pass
-        self.root.destroy()
+            pass  # window already closed
 
-    # ---------- asyncio thread ----------
-    async def ask(self, prompt, hidden=False):
-        future = self.loop.create_future()
-
-        def dialog():
-            value = simpledialog.askstring("ورود", prompt, show="*" if hidden else "",
-                                           parent=self.root)
-            self.loop.call_soon_threadsafe(
-                lambda: future.done() or future.set_result(value))
-
-        self.ui.put(dialog)
-        value = await future
+    async def _ask(self, prompt, hidden=False):
+        self._answer = self._loop.create_future()
+        self._emit("ask", prompt, hidden)
+        value = await self._answer
         if not value:
             raise RuntimeError("ورود لغو شد.")
         return value.strip()
 
+    async def _connect(self, d):
+        key = (int(d["api_id"]), d["api_hash"].strip(), d["proxy"].strip())
+        if self._client and key != self._key:
+            await self._client.disconnect()
+            self._client = None
+        if not self._client:
+            self._client = TelegramClient(SESSION, key[0], key[1], **proxy_options(key[2]))
+            self._key = key
+        await self._client.start(
+            phone=lambda: self._ask("شماره موبایل با کد کشور (+98...)"),
+            code_callback=lambda: self._ask("کد تأیید تلگرام"),
+            password=lambda: self._ask("رمز دومرحله‌ای", True),
+        )
+
+    async def _run(self, kind, d):
+        final = "آماده"
+        try:
+            save_json(CONFIG, {k: d[k] for k in ("api_id", "api_hash", "proxy", "folder", "parts")})
+            count = max(1, min(8, int(d["parts"])))
+            self._emit("progress", 0, "در حال اتصال...")
+            await self._connect(d)
+            if kind == "download":
+                msg = await self.find_message(d["link"].strip())
+                if not msg or not msg.file or not msg.file.size:
+                    raise RuntimeError("فایلی پیدا نشد.")
+                os.makedirs(d["folder"], exist_ok=True)
+                path = await self.download(msg, d["folder"], count)
+                final = "✅ ذخیره شد: " + os.path.basename(path)
+            else:
+                await self._upload(d["file"], d["dest"].strip(), d["caption"],
+                                   d["mode"] == "file", count)
+                final = "✅ ارسال شد."
+        except asyncio.CancelledError:
+            final = "متوقف شد. برای ادامه دوباره شروع را بزنید."
+        except Exception as e:
+            final = "❌ خطا: " + str(e)
+        finally:
+            self._emit("finished", final)
+
+    async def _entity(self, dest):
+        if not dest:
+            return "me"
+        if "t.me/c/" in dest:
+            await self._client.get_dialogs()
+            return types.PeerChannel(int(dest.split("t.me/c/")[1].split("/")[0]))
+        return dest
+
+    async def _upload(self, path, dest, caption, as_file, count):
+        if not os.path.isfile(path):
+            raise RuntimeError("اول یک فایل انتخاب کنید.")
+        info = os.stat(path)
+        size, name = info.st_size, os.path.basename(path)
+        me = await self._client.get_me()
+        total = (size + BLOCK - 1) // BLOCK
+        if not size or total > (8000 if me.premium else 4000):
+            raise RuntimeError("فایل خالی است یا از سقف حجم تلگرام بزرگ‌تر است.")
+        ext = os.path.splitext(name)[1].lower()
+        photo = not as_file and ext in (".jpg", ".jpeg", ".png")
+        if photo and size > 10 * 1024 * 1024:
+            raise RuntimeError("عکس بالای ۱۰ مگابایت را به صورت «فایل» بفرستید.")
+        entity = await self._entity(dest)
+
+        os.makedirs(UPLOADS, exist_ok=True)
+        state_file = os.path.join(UPLOADS, f"{me.id}_{size}_{int(info.st_mtime)}_{name}.json")
+        state = load_json(state_file)
+        # Telegram keeps uploaded parts only temporarily
+        if not state or time.time() - state["time"] > 3600:
+            state = {"id": helpers.generate_random_long(), "done": [], "time": time.time()}
+        done = set(state["done"])
+        todo = iter([i for i in range(total) if i not in done])
+        big = size > 10 * 1024 * 1024
+        began, initial = time.monotonic(), len(done)
+
+        with open(path, "rb") as f:
+            async def worker():
+                for i in todo:
+                    f.seek(i * BLOCK)
+                    chunk = f.read(BLOCK)
+                    if big:
+                        request = functions.upload.SaveBigFilePartRequest(state["id"], i, total, chunk)
+                    else:
+                        request = functions.upload.SaveFilePartRequest(state["id"], i, chunk)
+                    if not await self._client(request):
+                        raise RuntimeError("آپلود یک بخش ناموفق بود.")
+                    done.add(i)
+                    state.update(done=sorted(done), time=time.time())
+                    save_json(state_file, state)
+                    sent = min(size, len(done) * BLOCK)
+                    speed = (len(done) - initial) * BLOCK / max(time.monotonic() - began, 0.1)
+                    self._emit("progress", sent * 100 / size,
+                               f"{sent / size:.1%}  |  {sent / 1048576:.1f} / {size / 1048576:.1f} MB"
+                               f"  |  {speed / 1048576:.2f} MB/s")
+
+            tasks = [asyncio.ensure_future(worker()) for _ in range(count)]
+            try:
+                await asyncio.gather(*tasks)
+            finally:
+                for t in tasks:
+                    t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+        if big:
+            handle = types.InputFileBig(state["id"], total, name)
+        else:
+            handle = types.InputFile(state["id"], total, name, "")
+        options = {"caption": caption, "force_document": as_file}
+        if as_file:
+            options["attributes"] = [types.DocumentAttributeFilename(name)]
+        elif not photo:
+            attributes, mime = utils.get_attributes(path, supports_streaming=True)
+            options.update(attributes=attributes, mime_type=mime, supports_streaming=True)
+        self._emit("progress", 100, "در حال ارسال پیام...")
+        try:
+            await self._client.send_file(entity, handle, **options)
+        except Exception as e:
+            if "FilePart" in type(e).__name__:
+                os.remove(state_file)  # expired on server: start over next time
+            raise
+        os.remove(state_file)
+
     async def find_message(self, link):
         if not link:
-            async for m in self.client.iter_messages("me", limit=100):
+            async for m in self._client.iter_messages("me", limit=100):
                 if m.file:
                     return m
             return None
@@ -166,38 +240,11 @@ class App:
         if len(parts) < 2:
             raise RuntimeError("لینک پیام معتبر نیست.")
         if parts[0] == "c":
-            await self.client.get_dialogs()
+            await self._client.get_dialogs()
             chat = types.PeerChannel(int(parts[1]))
         else:
             chat = parts[0]
-        return await self.client.get_messages(chat, ids=int(parts[-1]))
-
-    async def run(self, api_id, api_hash, link, folder, count):
-        final = "آماده"
-        try:
-            if not self.client:
-                self.client = TelegramClient(SESSION, api_id, api_hash)
-            await self.client.start(
-                phone=lambda: self.ask("شماره موبایل با کد کشور (مثلا ‎+98...):"),
-                code_callback=lambda: self.ask("کد تأیید تلگرام:"),
-                password=lambda: self.ask("رمز دومرحله‌ای:", hidden=True),
-            )
-            msg = await self.find_message(link)
-            if not msg or not msg.file or not msg.file.size:
-                raise RuntimeError("فایلی پیدا نشد.")
-            path = await self.download(msg, folder, count)
-            final = "✅ ذخیره شد: " + os.path.basename(path)
-        except asyncio.CancelledError:
-            final = "متوقف شد. برای ادامه «شروع / ادامه» را بزنید."
-        except Exception as e:
-            final = "❌ خطا: " + str(e)
-        finally:
-            def finish():
-                self.status.set(final)
-                self.start_btn.config(state="normal")
-                self.pause_btn.config(state="disabled")
-
-            self.ui.put(finish)
+        return await self._client.get_messages(chat, ids=int(parts[-1]))
 
     async def download(self, msg, folder, count):
         size = msg.file.size
@@ -228,11 +275,7 @@ class App:
             text = (f"{done / size:.1%}  |  {done / 1048576:.1f} / {size / 1048576:.1f} MB"
                     f"  |  {speed / 1048576:.2f} MB/s  |  بخش‌ها: {len(parts)}")
 
-            def show():
-                self.bar["value"] = done * 100 / size
-                self.status.set(text)
-
-            self.ui.put(show)
+            self._emit("progress", done * 100 / size, text)
 
         with open(temp, "r+b") as f:
             async def fetch(part):
@@ -240,7 +283,7 @@ class App:
                 position = part["start"] + part["done"]
                 if position >= part["end"]:
                     return
-                async for chunk in self.client.iter_download(
+                async for chunk in self._client.iter_download(
                         msg.media, offset=position, request_size=BLOCK, file_size=size):
                     data = chunk[:part["end"] - position]
                     f.seek(position)
@@ -272,6 +315,14 @@ class App:
 
 
 if __name__ == "__main__":
-    window = tk.Tk()
-    App(window)
-    window.mainloop()
+    api = Api()
+    with open(os.path.join(BASE, "ui.html"), encoding="utf-8") as page:
+        api._window = webview.create_window("انتقال فایل تلگرام", html=page.read(), js_api=api,
+                                            width=620, height=820, background_color="#e6ebf2")
+    webview.start()
+    api.pause()
+    if api._client:
+        try:
+            asyncio.run_coroutine_threadsafe(api._client.disconnect(), api._loop).result(5)
+        except Exception:
+            pass

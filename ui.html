@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="fa" dir="rtl"><head><meta charset="utf-8"><style>
+:root{--bg:#e6ebf2;--fg:#3b4658;--ac:#3d7bea;--out:6px 6px 12px #c3c9d4,-6px -6px 12px #fff;--in:inset 4px 4px 8px #c3c9d4,inset -4px -4px 8px #fff}
+*{box-sizing:border-box;font-family:Vazirmatn,"Segoe UI",Tahoma,sans-serif}
+body{margin:0;padding:18px 24px;background:var(--bg);color:var(--fg);font-size:14px}
+.card{box-shadow:var(--out);border-radius:20px;padding:14px 18px;margin-bottom:18px}
+label{display:block;margin:8px 6px 4px}
+input,textarea,select{width:100%;border:0;outline:0;background:var(--bg);color:var(--fg);box-shadow:var(--in);border-radius:12px;padding:10px 14px}
+input:focus,textarea:focus,button:focus-visible{outline:2px solid var(--ac)}
+button{border:0;background:var(--bg);color:var(--fg);box-shadow:var(--out);border-radius:12px;padding:10px 22px;cursor:pointer}
+button:active,button.on{box-shadow:var(--in);color:var(--ac)}
+button:disabled{opacity:.4;cursor:default}
+.row{display:flex;gap:14px;align-items:center}.row>input{flex:1}.tabs button{flex:1;font-weight:bold}
+.tabs{margin-bottom:18px}
+.bar{height:16px;border-radius:10px;box-shadow:var(--in);overflow:hidden}.bar div{height:100%;width:0;background:var(--ac)}
+#status{text-align:center;min-height:22px;margin:10px}
+.hide{display:none}
+dialog{border:0;border-radius:20px;background:var(--bg);color:var(--fg);width:320px}
+.ltr{direction:ltr;text-align:left}
+</style></head><body>
+<div class="row tabs"><button id="t-download" class="on" onclick="tab('download')">⬇ دانلود</button><button id="t-upload" onclick="tab('upload')">⬆ آپلود</button></div>
+<div class="card">
+<label>API ID</label><input id="api_id" class="ltr">
+<label>API Hash</label><input id="api_hash" type="password" class="ltr">
+<label>پروکسی (اختیاری)</label><input id="proxy" class="ltr" placeholder="socks5://127.0.0.1:1080">
+<label>تعداد بخش همزمان (۱ تا ۸)</label><input id="parts" type="number" min="1" max="8">
+</div>
+<div class="card" id="download">
+<label>لینک پیام (خالی = آخرین فایل Saved Messages)</label><input id="link" class="ltr">
+<label>پوشه ذخیره</label><div class="row"><input id="folder" class="ltr"><button onclick="pick('folder','pick_folder')">انتخاب</button></div>
+</div>
+<div class="card hide" id="upload">
+<label>فایل</label><div class="row"><input id="file" class="ltr" readonly><button onclick="pick('file','pick_file')">انتخاب</button></div>
+<label>نوع ارسال</label><select id="mode"><option value="media">عکس / ویدیو (قابل نمایش در تلگرام)</option><option value="file">فایل (بدون تغییر کیفیت)</option></select>
+<label>مقصد (خالی = Saved Messages)</label><input id="dest" class="ltr" placeholder="@channel">
+<label>کپشن</label><textarea id="caption" rows="2"></textarea>
+</div>
+<div class="bar"><div id="fill"></div></div><div id="status">آماده</div>
+<div class="row" style="justify-content:center"><button id="go" onclick="start()">شروع / ادامه</button><button id="stop" onclick="pywebview.api.pause()" disabled>توقف</button></div>
+<dialog id="dlg"><form method="dialog"><p id="q"></p><input id="a" class="ltr"><div class="row" style="margin-top:16px"><button value="ok">تأیید</button><button value="no">لغو</button></div></form></dialog>
+<script>
+const $=id=>document.getElementById(id);let current='download';
+function tab(n){current=n;for(const x of ['download','upload']){$(x).classList.toggle('hide',x!==n);$('t-'+x).classList.toggle('on',x===n)}}
+async function pick(id,fn){const v=await pywebview.api[fn]();if(v)$(id).value=v}
+function busy(b){$('go').disabled=b;$('stop').disabled=!b}
+function start(){const d={};for(const i of ['api_id','api_hash','proxy','parts','link','folder','file','mode','dest','caption'])d[i]=$(i).value;
+if(!/^\d+$/.test(d.api_id.trim())||!d.api_hash.trim()){$('status').textContent='API ID و API Hash را درست وارد کنید.';return}
+busy(true);pywebview.api.start(current,d)}
+function progress(p,t){$('fill').style.width=p+'%';$('status').textContent=t}
+function finished(t){busy(false);$('status').textContent=t;$('dlg').close('done')}
+function ask(q,hidden){$('q').textContent=q;$('a').value='';$('a').type=hidden?'password':'text';$('dlg').returnValue='';$('dlg').showModal()}
+$('dlg').addEventListener('close',()=>{const r=$('dlg').returnValue;if(r!=='done')pywebview.api.answer(r==='ok'?$('a').value:'')});
+window.addEventListener('pywebviewready',async()=>{const c=await pywebview.api.config();for(const k in c)if($(k))$(k).value=c[k]});
+</script></body></html>
